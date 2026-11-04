@@ -175,7 +175,3 @@ gatekeeper/
 Gatekeeper currently includes authentication, refresh-token management, RBAC endpoints, database migrations, and automated tests.
 
 The project is being developed incrementally, with further improvements to documentation, security hardening, and production readiness planned.
-
-## License
-
-No license has been specified yet.
