@@ -7,7 +7,8 @@ use tower::ServiceExt;
 async fn test_app() -> axum::Router {
     dotenvy::dotenv().ok();
 
-    let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set in .env");
+    let database_url =
+        std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set in .env");
 
     let pool = gatekeeper::db::create_pool(&database_url)
         .await

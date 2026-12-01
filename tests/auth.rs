@@ -1319,3 +1319,162 @@ async fn expired_login_cooldown_allows_a_fresh_attempt_window() {
 
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+// Test setup for the permission-based authorization endpoint.
+async fn authorize_test_setup(permission: Option<&str>) -> (axum::Router, Uuid, String) {
+    dotenvy::dotenv().ok();
+
+    let app = test_app().await;
+    let database_url =
+        env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set in .env");
+    let pool = gatekeeper::db::create_pool(&database_url)
+        .await
+        .expect("test database connection should succeed");
+
+    let email = format!("{}@example.com", Uuid::new_v4());
+    let user_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash) VALUES ($1, 'test-hash') RETURNING id",
+    )
+    .bind(&email)
+    .fetch_one(&pool)
+    .await
+    .expect("test user should be created");
+
+    if let Some(permission_key) = permission {
+        let role_name = format!("test-authorize-role-{}", Uuid::new_v4());
+        let role_id: Uuid = sqlx::query_scalar("INSERT INTO roles (name) VALUES ($1) RETURNING id")
+            .bind(&role_name)
+            .fetch_one(&pool)
+            .await
+            .expect("test role should be created");
+
+        let permission_id: Uuid =
+            sqlx::query_scalar("INSERT INTO permissions (key) VALUES ($1) RETURNING id")
+                .bind(permission_key)
+                .fetch_one(&pool)
+                .await
+                .expect("test permission should be created");
+
+        sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)")
+            .bind(user_id)
+            .bind(role_id)
+            .execute(&pool)
+            .await
+            .expect("role should be assigned to test user");
+
+        sqlx::query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)")
+            .bind(role_id)
+            .bind(permission_id)
+            .execute(&pool)
+            .await
+            .expect("permission should be assigned to test role");
+    }
+
+    let secret = env::var("JWT_SECRET").expect("JWT_SECRET must be set in .env");
+    let token = gatekeeper::auth::token::create_access_token(user_id, &secret)
+        .expect("test access token should be created");
+
+    (app, user_id, token)
+}
+
+#[tokio::test]
+async fn authorize_permission_rejects_missing_token() {
+    let app = test_app().await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/authorize")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"permission": "orders.read"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn authorize_permission_rejects_user_without_permission() {
+    let requested_permission = format!("test.missing.{}", Uuid::new_v4());
+    let (app, _user_id, token) = authorize_test_setup(None).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/authorize")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({"permission": requested_permission}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let actual: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(actual["error"], "permission_denied");
+}
+
+#[tokio::test]
+async fn authorize_permission_allows_user_with_permission() {
+    let permission = format!("test.allowed.{}", Uuid::new_v4());
+    let (app, user_id, token) = authorize_test_setup(Some(&permission)).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/authorize")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(json!({"permission": permission}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let actual: Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(actual["allowed"], true);
+    assert_eq!(actual["message"], "Permission granted.");
+    assert_eq!(actual["user_id"], user_id.to_string());
+    assert_eq!(actual["permission"], permission);
+}
+
+#[tokio::test]
+async fn authorize_permission_rejects_invalid_permission_keys() {
+    let app = test_app().await;
+    let invalid_permissions = ["", " orders.read", "orders.read ", &"x".repeat(129)];
+
+    for permission in invalid_permissions {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/authorize")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"permission": permission}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "expected invalid permission key to be rejected: {permission:?}"
+        );
+    }
+}

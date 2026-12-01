@@ -108,6 +108,10 @@ All endpoints return JSON unless otherwise indicated. Protected endpoints requir
 | POST | `/api/auth/refresh` | Refresh access credentials |
 | POST | `/api/auth/logout` | Log out and invalidate the refresh token |
 
+| GET | `/api/auth/permission-check` | Check the `users.read` permission |
+
+| POST | `/api/auth/authorize` | Check a requested permission for the authenticated user |
+
 ### Roles and Permissions
 
 | Method | Endpoint | Required permission |
@@ -118,10 +122,10 @@ All endpoints return JSON unless otherwise indicated. Protected endpoints requir
 | POST | `/api/rbac/permissions` | `permissions.create` |
 | GET | `/api/rbac/users/{user_id}/roles` | `roles.read` |
 | POST | `/api/rbac/users/{user_id}/roles` | `roles.assign` |
-| DELETE | `/api/rbac/users/{user_id}/roles` | `roles.assign` |
+| DELETE | `/api/rbac/users/{user_id}/roles/{role_id}` | `roles.assign` |
 | GET | `/api/rbac/roles/{role_id}/permissions` | `permissions.read` |
 | POST | `/api/rbac/roles/{role_id}/permissions` | `permissions.assign` |
-| DELETE | `/api/rbac/roles/{role_id}/permissions` | `permissions.assign` |
+| DELETE | `/api/rbac/roles/{role_id}/permissions/{permission_id}` | `permissions.assign` |
 
 Protected endpoints require authentication and the corresponding permission. Assignment endpoints modify the relationship between existing records; they do not delete the underlying users, roles, or permissions.
 
@@ -170,8 +174,38 @@ gatekeeper/
 └── README.md
 ```
 
+## OrderRecon Integration
+
+Gatekeeper provides authorization for the OrderRecon API. OrderRecon sends the caller's bearer access token and required permission to `POST /api/auth/authorize`. Gatekeeper validates the token, checks that the user is active, and loads current permissions from PostgreSQL.
+
+The authorization request contains a permission key:
+
+```json
+{
+  "permission": "orders.read"
+}
+```
+
+Successful authorization returns `allowed: true`. Missing or invalid authentication returns HTTP 401; an authenticated user without the permission receives HTTP 403. OrderRecon fails closed when Gatekeeper is unavailable or returns an unexpected response.
+
+OrderRecon uses these permission keys:
+
+- `orders.read`, `orders.create`
+- `payments.read`, `payments.import`
+- `reconciliation.read`, `reconciliation.execute`
+- `discrepancies.read`, `discrepancies.resolve`
+- `reports.read`
+
+The migration `20261027000000_seed_orderrecon_permissions.sql` inserts these permission records without duplicating existing keys. Run administrator bootstrap operations only against the intended database.
+
+For local development, start Gatekeeper at its configured address (default `127.0.0.1:8001`) before testing authenticated OrderRecon routes. Keep both services on loopback for local-only use. For remote deployment, use HTTPS between services and protect secrets and database credentials.
+
 ## Current Status
 
 Gatekeeper currently includes authentication, refresh-token management, RBAC endpoints, database migrations, and automated tests.
 
-The project is being developed incrementally, with further improvements to documentation, security hardening, and production readiness planned.
+The project includes authentication, refresh-token management, database-backed RBAC, and an authorization endpoint used by OrderRecon. Production deployment still requires environment-specific security review, secure transport for remote connections, monitoring, and appropriate abuse controls. Further improvements to documentation, security hardening, and production readiness remain planned.
+
+## License
+
+No license has been specified yet.

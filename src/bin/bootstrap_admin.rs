@@ -8,6 +8,15 @@ const ADMIN_PERMISSIONS: &[(&str, &str)] = &[
     ("permissions.create", "Create permissions"),
     ("roles.assign", "Assign roles to users"),
     ("permissions.assign", "Assign permissions to roles"),
+    ("orders.read", "View orders"),
+    ("orders.create", "Create orders"),
+    ("payments.read", "View payments"),
+    ("payments.import", "Import payments"),
+    ("reconciliation.read", "View reconciliation runs"),
+    ("reconciliation.execute", "Execute reconciliation"),
+    ("discrepancies.read", "View discrepancies"),
+    ("discrepancies.resolve", "Resolve discrepancies"),
+    ("reports.read", "View reconciliation reports"),
 ];
 
 #[tokio::main]

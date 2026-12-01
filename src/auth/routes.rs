@@ -46,6 +46,11 @@ pub struct LogoutRequest {
     pub refresh_token: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AuthorizeRequest {
+    pub permission: String,
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/register", post(register))
@@ -53,6 +58,7 @@ pub fn router() -> Router<AppState> {
         .route("/refresh", post(refresh))
         .route("/logout", post(logout))
         .route("/permission-check", get(permission_check))
+        .route("/authorize", post(authorize_permission))
         .route("/me", axum::routing::get(me))
 }
 
@@ -469,6 +475,34 @@ async fn permission_check(
         "message": "Permission granted.",
         "user_id": user.id,
         "permission": "users.read"
+    })))
+}
+
+async fn authorize_permission(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AuthorizeRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if payload.permission.is_empty()
+        || payload.permission.trim() != payload.permission
+        || payload.permission.len() > 128
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_request",
+                "message": "Provide a valid permission key."
+            })),
+        ));
+    }
+
+    let user = crate::auth::authorization::authorize(&state, &headers, &payload.permission).await?;
+
+    Ok(Json(json!({
+        "allowed": true,
+        "message": "Permission granted.",
+        "user_id": user.id,
+        "permission": payload.permission
     })))
 }
 
