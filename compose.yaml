@@ -1,0 +1,59 @@
+name: gatekeeper
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    env_file:
+      - .env.postgres
+    environment:
+      POSTGRES_USER: gatekeeper_user
+      POSTGRES_DB: gatekeeper
+    volumes:
+      - gatekeeper_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gatekeeper_user -d gatekeeper"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      - database
+
+  gatekeeper:
+    image: gatekeeper:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env.docker
+    environment:
+      BIND_ADDR: 0.0.0.0:8001
+      RUST_LOG: info
+    ports:
+      - "127.0.0.1:8001:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://127.0.0.1:8001/ready >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - database
+      - shared_auth
+
+volumes:
+  gatekeeper_pg_data:
+    external: true
+    name: orderrecon-local_postgres_data
+
+networks:
+  database:
+    internal: true
+  shared_auth:
+    external: true
+    name: app_auth_shared

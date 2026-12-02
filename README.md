@@ -200,6 +200,50 @@ The migration `20261027000000_seed_orderrecon_permissions.sql` inserts these per
 
 For local development, start Gatekeeper at its configured address (default `127.0.0.1:8001`) before testing authenticated OrderRecon routes. Keep both services on loopback for local-only use. For remote deployment, use HTTPS between services and protect secrets and database credentials.
 
+## Integration Validation (2026-12-02)
+
+Gatekeeper and OrderRecon completed a local integration validation on
+2026-12-02.
+
+### Automated verification
+
+- `cargo test`: 82 tests passed, 0 failed.
+- `cargo check --all-targets`: passed.
+- OrderRecon `ORDERRECON_TEST_DATABASE=orderrecon_test cargo test`:
+  50 tests passed, 0 failed.
+- OrderRecon `cargo check --all-targets`: passed.
+
+### Live integration checks
+
+- Gatekeeper readiness returned HTTP 200 with PostgreSQL connected.
+- OrderRecon health returned HTTP 200 with MongoDB connected.
+- Authorization requests without a bearer token were rejected with HTTP 401.
+- An authorized account successfully read OrderRecon orders (HTTP 200).
+- An authenticated account without the required permission was denied
+  (HTTP 403, `PERMISSION_DENIED`).
+- With Gatekeeper stopped, an authenticated OrderRecon orders request
+  returned HTTP 503 with `AUTHORIZATION_UNAVAILABLE`.
+- After Gatekeeper restarted, readiness and health returned HTTP 200,
+  and unauthenticated OrderRecon access remained blocked with HTTP 401.
+
+These checks validate the tested local authentication, authorization,
+fail-closed, and recovery paths. They are not a production security
+certification. Review deployment configuration, HTTPS for remote service
+communication, secret management, network exposure, monitoring, and
+operational safeguards before production deployment.
+
+Reproduce the automated checks from each repository root:
+
+```bash
+# Gatekeeper
+cargo test
+cargo check --all-targets
+
+# OrderRecon
+ORDERRECON_TEST_DATABASE=orderrecon_test cargo test
+cargo check --all-targets
+```
+
 ## Current Status
 
 Gatekeeper currently includes authentication, refresh-token management, RBAC endpoints, database migrations, and automated tests.
