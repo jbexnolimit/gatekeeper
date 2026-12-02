@@ -210,7 +210,7 @@ Gatekeeper and OrderRecon completed a local integration validation on
 - `cargo test`: 82 tests passed, 0 failed.
 - `cargo check --all-targets`: passed.
 - OrderRecon `ORDERRECON_TEST_DATABASE=orderrecon_test cargo test`:
-  50 tests passed, 0 failed.
+  55 tests passed, 0 failed.
 - OrderRecon `cargo check --all-targets`: passed.
 
 ### Live integration checks
