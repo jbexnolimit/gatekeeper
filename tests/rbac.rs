@@ -1461,3 +1461,209 @@ async fn remove_permission_from_role_rejects_insufficient_permission() {
 
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
+
+// HookRelay reserved-permission security regression tests.
+async fn reserved_permission_id_for_test() -> uuid::Uuid {
+    dotenvy::dotenv().ok();
+    let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = gatekeeper::db::create_pool(&database_url).await.unwrap();
+
+    sqlx::query_scalar(
+        "INSERT INTO permissions (key) VALUES ('hookrelay.platform_admin') \
+         ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn create_permission_rejects_reserved_hookrelay_platform_admin() {
+    let (app, token) = app_with_permission("permissions.create").await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/rbac/permissions")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "key": "hookrelay.platform_admin",
+                        "description": "Reserved platform permission"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn assign_permission_rejects_reserved_hookrelay_platform_admin() {
+    let permission_id = reserved_permission_id_for_test().await;
+    let (app, token) = app_with_permission("permissions.assign").await;
+    let role_id = create_assignment_test_role().await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/rbac/roles/{role_id}/permissions"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"permission_id": permission_id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn assign_role_rejects_role_with_reserved_permission() {
+    let permission_id = reserved_permission_id_for_test().await;
+    let role_id = create_assignment_test_role().await;
+    let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = gatekeeper::db::create_pool(&database_url).await.unwrap();
+
+    sqlx::query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(permission_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (app, token) = app_with_permission("roles.assign").await;
+    let target_user_id = register_assignment_test_user(&app).await;
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/rbac/users/{target_user_id}/roles"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"role_id": role_id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let assignment_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_roles WHERE user_id = $1 AND role_id = $2)",
+    )
+    .bind(target_user_id)
+    .bind(role_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    assert!(!assignment_exists);
+}
+
+#[tokio::test]
+async fn remove_role_rejects_role_with_reserved_permission() {
+    let permission_id = reserved_permission_id_for_test().await;
+    let role_id = create_assignment_test_role().await;
+    let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = gatekeeper::db::create_pool(&database_url).await.unwrap();
+
+    sqlx::query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(permission_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (app, token) = app_with_permission("roles.assign").await;
+    let target_user_id = register_assignment_test_user(&app).await;
+
+    sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)")
+        .bind(target_user_id)
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/rbac/users/{target_user_id}/roles/{role_id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let assignment_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_roles WHERE user_id = $1 AND role_id = $2)",
+    )
+    .bind(target_user_id)
+    .bind(role_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    assert!(assignment_exists);
+}
+
+#[tokio::test]
+async fn remove_permission_rejects_reserved_hookrelay_platform_admin() {
+    let permission_id = reserved_permission_id_for_test().await;
+    let role_id = create_assignment_test_role().await;
+    let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = gatekeeper::db::create_pool(&database_url).await.unwrap();
+
+    sqlx::query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(permission_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (app, token) = app_with_permission("permissions.assign").await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/rbac/roles/{role_id}/permissions/{permission_id}"
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let assignment_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM role_permissions WHERE role_id = $1 AND permission_id = $2)",
+    )
+    .bind(role_id)
+    .bind(permission_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    assert!(assignment_exists);
+}

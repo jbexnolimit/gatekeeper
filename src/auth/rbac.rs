@@ -12,6 +12,8 @@ use validator::Validate;
 
 use crate::{AppState, auth::authorization::authorize};
 
+const RESERVED_PERMISSION_KEYS: &[&str] = &["hookrelay.platform_admin"];
+
 #[derive(Debug, Deserialize, Validate)]
 struct CreateRoleRequest {
     #[validate(length(min = 1, max = 100))]
@@ -325,6 +327,13 @@ async fn create_permission(
     let key = input.key.trim().to_owned();
     let description = normalize_description(input.description);
 
+    if RESERVED_PERMISSION_KEYS.contains(&key.as_str()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "reserved_permission"})),
+        ));
+    }
+
     if key.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -385,6 +394,32 @@ async fn assign_role_to_user(
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     authorize(&state, &headers, "roles.assign").await?;
 
+    let protected_role: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1
+            FROM role_permissions rp
+            INNER JOIN permissions p ON p.id = rp.permission_id
+            WHERE rp.role_id = $1 AND p.key = ANY($2)
+        )",
+    )
+    .bind(input.role_id)
+    .bind(RESERVED_PERMISSION_KEYS)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "role_assignment_check_failed"})),
+        )
+    })?;
+
+    if protected_role {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "reserved_role_assignment"})),
+        ));
+    }
+
     let result = sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)")
         .bind(user_id)
         .bind(input.role_id)
@@ -422,6 +457,32 @@ async fn assign_permission_to_role(
     Json(input): Json<AssignPermissionRequest>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     authorize(&state, &headers, "permissions.assign").await?;
+
+    let permission_key: Option<String> =
+        sqlx::query_scalar("SELECT key FROM permissions WHERE id = $1")
+            .bind(input.permission_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "permission_lookup_failed"})),
+                )
+            })?;
+
+    let Some(permission_key) = permission_key else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "role_or_permission_not_found"})),
+        ));
+    };
+
+    if RESERVED_PERMISSION_KEYS.contains(&permission_key.as_str()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "reserved_permission"})),
+        ));
+    }
 
     let result =
         sqlx::query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)")
@@ -461,6 +522,32 @@ async fn remove_role_from_user(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     authorize(&state, &headers, "roles.assign").await?;
 
+    let protected_role: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1
+            FROM role_permissions rp
+            INNER JOIN permissions p ON p.id = rp.permission_id
+            WHERE rp.role_id = $1 AND p.key = ANY($2)
+        )",
+    )
+    .bind(role_id)
+    .bind(RESERVED_PERMISSION_KEYS)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "role_assignment_check_failed"})),
+        )
+    })?;
+
+    if protected_role {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "reserved_role_assignment"})),
+        ));
+    }
+
     let result = sqlx::query("DELETE FROM user_roles WHERE user_id = $1 AND role_id = $2")
         .bind(user_id)
         .bind(role_id)
@@ -493,6 +580,28 @@ async fn remove_permission_from_role(
     Path((role_id, permission_id)): Path<(uuid::Uuid, uuid::Uuid)>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     authorize(&state, &headers, "permissions.assign").await?;
+
+    let permission_key: Option<String> =
+        sqlx::query_scalar("SELECT key FROM permissions WHERE id = $1")
+            .bind(permission_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "permission_lookup_failed"})),
+                )
+            })?;
+
+    if permission_key
+        .as_deref()
+        .is_some_and(|key| RESERVED_PERMISSION_KEYS.contains(&key))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "reserved_permission"})),
+        ));
+    }
 
     let result =
         sqlx::query("DELETE FROM role_permissions WHERE role_id = $1 AND permission_id = $2")

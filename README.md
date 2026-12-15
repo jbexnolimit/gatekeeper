@@ -253,3 +253,39 @@ The project includes authentication, refresh-token management, database-backed R
 ## License
 
 No license has been specified yet.
+
+## HookRelay Platform Super Admin
+
+HookRelay platform administration uses the reserved Gatekeeper permission
+`hookrelay.platform_admin`. This permission is intended only for trusted platform
+operators. Ordinary RBAC endpoints reject attempts to create, grant, or remove this
+reserved permission through regular role-management operations.
+
+The migration file
+`migrations/20261215000000_seed_hookrelay_platform_admin.sql` seeds the permission.
+Creating this file does not apply it to any database. Review the target database and
+obtain explicit approval before applying migrations.
+
+### Grant or revoke platform access
+
+The `hookrelay_platform_admin` CLI grants or revokes the dedicated
+`hookrelay_platform_super_admin` role for an existing Gatekeeper account identified
+by email. Ensure the target account already exists and is active before granting.
+
+```bash
+# From the Gatekeeper repository, with DATABASE_URL configured for the intended DB:
+cargo run --bin hookrelay_platform_admin -- grant admin@example.com
+
+# Remove only the dedicated platform-admin role assignment:
+cargo run --bin hookrelay_platform_admin -- revoke admin@example.com
+```
+
+Replace the example email with the exact intended account. These commands perform
+database writes: inspect the resolved database target and obtain explicit approval
+before running either command. Do not use an ordinary application administrator
+role as a substitute for this dedicated permission.
+
+The grant command refuses to reuse a role with unrelated permissions or other user
+assignments. Revocation removes only the dedicated role assignment and leaves the
+user's other roles intact. Treat platform-admin access as highly privileged and
+grant it only to explicitly authorized operators.
