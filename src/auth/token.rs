@@ -49,6 +49,7 @@ pub fn validate_access_token(
 
     validation.required_spec_claims.insert("sub".to_owned());
     validation.required_spec_claims.insert("iat".to_owned());
+    validation.required_spec_claims.insert("exp".to_owned());
 
     let token_data = decode::<Claims>(token, &key, &validation)?;
 
@@ -95,6 +96,24 @@ mod tests {
     #[test]
     fn rejects_malformed_token() {
         assert!(validate_access_token("not.a.valid.jwt", TEST_SECRET).is_err());
+    }
+
+    #[test]
+    fn rejects_token_missing_expiration_claim() {
+        let now = jsonwebtoken::get_current_timestamp();
+        let claims = serde_json::json!({
+            "sub": Uuid::new_v4().to_string(),
+            "iat": now,
+        });
+
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        )
+        .unwrap();
+
+        assert!(validate_access_token(&token, TEST_SECRET).is_err());
     }
 
     #[test]

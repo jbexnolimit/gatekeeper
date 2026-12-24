@@ -31,8 +31,9 @@ Gatekeeper is a backend portfolio project focused on secure authentication, perm
 Install the following before running the project:
 
 - Rust and Cargo
-- PostgreSQL
+- PostgreSQL, for host-based development
 - Git
+- Docker Engine and the Docker Compose plugin, for containerized development
 
 ## Getting Started
 
@@ -93,6 +94,14 @@ curl -i http://127.0.0.1:8001/ready
 ```
 
 The readiness endpoint checks whether the application can connect to PostgreSQL.
+
+### Docker Compose Setup
+
+Docker Compose can run Gatekeeper and PostgreSQL in containers. Before starting, verify that `.env.docker` and `.env.postgres` exist and contain the settings required by `compose.yaml`. These ignored files are not generated automatically; keep credentials and secrets private.
+
+Compose expects the external volume `orderrecon-local_postgres_data` and network `app_auth_shared`. Inspect them with `docker volume inspect orderrecon-local_postgres_data` and `docker network inspect app_auth_shared`. The volume may contain existing database data; do not remove or recreate it during setup.
+
+Start with `docker compose up --build -d`, then inspect with `docker compose ps` and `docker compose logs --tail=100 gatekeeper`. The API is exposed at `127.0.0.1:8003` on the host and port `8001` in the container. Verify `/health` and `/ready` at `http://127.0.0.1:8003`. Gatekeeper checks and applies pending SQLx migrations at startup, so verify the target database first. Stop services with `docker compose down`; avoid `-v` or `--volumes` when preserving database data matters.
 
 ## API Endpoints
 

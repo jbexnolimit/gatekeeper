@@ -48,7 +48,8 @@ pub async fn authorize(
         .bind(user_id)
         .fetch_optional(&state.db)
         .await
-        .map_err(|_| {
+        .map_err(|error| {
+            tracing::error!(operation = "authorization_user_lookup", error = %error, "Database operation failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 axum::Json(json!({"error": "user_lookup_failed"})),
@@ -61,7 +62,8 @@ pub async fn authorize(
 
     let permissions = fetch_user_permissions(&state.db, user_id)
         .await
-        .map_err(|_| {
+        .map_err(|error| {
+            tracing::error!(operation = "authorization_permission_lookup", error = %error, "Database operation failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 axum::Json(json!({"error": "permission_lookup_failed"})),

@@ -1006,7 +1006,32 @@ async fn refresh_rotates_refresh_token() {
 
     assert_ne!(old_refresh_token, new_refresh_token);
 
+    // The replacement token must remain usable for the next rotation.
+    let next_refresh_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/refresh")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"refresh_token": new_refresh_token}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(next_refresh_response.status(), StatusCode::OK);
+
+    let next_refresh_body = to_bytes(next_refresh_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let next_refresh_json: Value = serde_json::from_slice(&next_refresh_body).unwrap();
+    assert!(next_refresh_json["refresh_token"].as_str().is_some());
+
     let reuse_response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -1021,6 +1046,212 @@ async fn refresh_rotates_refresh_token() {
         .unwrap();
 
     assert_eq!(reuse_response.status(), StatusCode::UNAUTHORIZED);
+
+    // The intermediate replacement token was also consumed by rotation.
+    let replacement_reuse_response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/refresh")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"refresh_token": new_refresh_token}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        replacement_reuse_response.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn refresh_rejects_inactive_account() {
+    let app = test_app().await;
+    let email = format!("{}@example.com", Uuid::new_v4());
+    let password = "TestPassword123!";
+
+    let register_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"email": email, "password": password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(register_response.status(), StatusCode::CREATED);
+
+    let login_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"email": email, "password": password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_response.status(), StatusCode::OK);
+
+    let login_body = to_bytes(login_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let login_json: Value = serde_json::from_slice(&login_body).unwrap();
+    let refresh_token = login_json["refresh_token"]
+        .as_str()
+        .expect("login should return a refresh token")
+        .to_owned();
+
+    let database_url =
+        env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set in .env");
+    let pool = gatekeeper::db::create_pool(&database_url)
+        .await
+        .expect("database connection should succeed");
+
+    let result = sqlx::query("UPDATE users SET is_active = FALSE WHERE email = $1")
+        .bind(&email)
+        .execute(&pool)
+        .await
+        .expect("test user should be deactivated");
+    assert_eq!(result.rows_affected(), 1);
+
+    let refresh_response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/refresh")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"refresh_token": refresh_token}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(refresh_response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn concurrent_refresh_requests_only_rotate_token_once() {
+    let app = test_app().await;
+    let email = format!("{}@example.com", Uuid::new_v4());
+    let password = "TestPassword123!";
+
+    let register_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"email": email, "password": password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(register_response.status(), StatusCode::CREATED);
+
+    let login_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"email": email, "password": password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_response.status(), StatusCode::OK);
+
+    let login_body = to_bytes(login_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let login_json: Value = serde_json::from_slice(&login_body).unwrap();
+    let refresh_token = login_json["refresh_token"]
+        .as_str()
+        .expect("login should return a refresh token")
+        .to_owned();
+
+    let refresh_request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/refresh")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"refresh_token": refresh_token}).to_string(),
+            ))
+            .unwrap()
+    };
+
+    let (first_result, second_result) = tokio::join!(
+        app.clone().oneshot(refresh_request()),
+        app.clone().oneshot(refresh_request()),
+    );
+
+    let first_response = first_result.unwrap();
+    let second_response = second_result.unwrap();
+    let first_status = first_response.status();
+    let second_status = second_response.status();
+
+    assert_eq!(
+        usize::from(first_status == StatusCode::OK) + usize::from(second_status == StatusCode::OK),
+        1,
+        "exactly one concurrent refresh request should succeed"
+    );
+    assert!(
+        (first_status == StatusCode::OK && second_status == StatusCode::UNAUTHORIZED)
+            || (first_status == StatusCode::UNAUTHORIZED && second_status == StatusCode::OK),
+        "expected one 200 and one 401, got {first_status} and {second_status}"
+    );
+
+    let successful_response = if first_status == StatusCode::OK {
+        first_response
+    } else {
+        second_response
+    };
+    let response_body = to_bytes(successful_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let response_json: Value = serde_json::from_slice(&response_body).unwrap();
+    let replacement_token = response_json["refresh_token"]
+        .as_str()
+        .expect("successful refresh should return a replacement token");
+
+    let replacement_response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/refresh")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"refresh_token": replacement_token}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(replacement_response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1113,6 +1344,7 @@ async fn login_rate_limit_blocks_repeated_failed_attempts() {
     let max_attempts = env::var("LOGIN_MAX_FAILED_ATTEMPTS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=100).contains(value))
         .unwrap_or(5);
 
     let app = test_app().await;
@@ -1249,6 +1481,7 @@ async fn expired_login_cooldown_allows_a_fresh_attempt_window() {
     let max_attempts = env::var("LOGIN_MAX_FAILED_ATTEMPTS")
         .ok()
         .and_then(|value| value.parse::<i32>().ok())
+        .filter(|value| (1..=100).contains(value))
         .unwrap_or(5);
 
     sqlx::query(
@@ -1477,4 +1710,223 @@ async fn authorize_permission_rejects_invalid_permission_keys() {
             "expected invalid permission key to be rejected: {permission:?}"
         );
     }
+}
+
+// Regression tests for the HookRelay platform-admin user lookup endpoint.
+
+async fn platform_admin_user_details_test_setup(
+    grant_platform_admin: bool,
+) -> (axum::Router, Uuid, String, sqlx::PgPool) {
+    let app = test_app().await;
+    let database_url = env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = gatekeeper::db::create_pool(&database_url)
+        .await
+        .expect("test database connection should succeed");
+
+    let email = format!("{}@example.com", Uuid::new_v4());
+    let user_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash) VALUES ($1, 'test-hash') RETURNING id",
+    )
+    .bind(email)
+    .fetch_one(&pool)
+    .await
+    .expect("test user should be created");
+
+    if grant_platform_admin {
+        let permission_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO permissions (key)
+             VALUES ('hookrelay.platform_admin')
+             ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key
+             RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("reserved platform-admin permission should exist");
+
+        let role_name = format!("test-platform-admin-{}", Uuid::new_v4());
+        let role_id: Uuid = sqlx::query_scalar("INSERT INTO roles (name) VALUES ($1) RETURNING id")
+            .bind(role_name)
+            .fetch_one(&pool)
+            .await
+            .expect("test role should be created");
+
+        sqlx::query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)")
+            .bind(role_id)
+            .bind(permission_id)
+            .execute(&pool)
+            .await
+            .expect("platform-admin permission should be assigned to test role");
+
+        sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)")
+            .bind(user_id)
+            .bind(role_id)
+            .execute(&pool)
+            .await
+            .expect("test user should receive platform-admin role");
+    }
+
+    let secret = env::var("JWT_SECRET").expect("JWT_SECRET must be set");
+    let token = gatekeeper::auth::token::create_access_token(user_id, &secret)
+        .expect("test access token should be created");
+
+    (app, user_id, token, pool)
+}
+
+#[tokio::test]
+async fn platform_admin_can_retrieve_active_user_details() {
+    let (app, _admin_id, token, pool) = platform_admin_user_details_test_setup(true).await;
+    let email = format!("{}@example.com", Uuid::new_v4());
+    let target_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash) VALUES ($1, 'target-test-hash') RETURNING id",
+    )
+    .bind(&email)
+    .fetch_one(&pool)
+    .await
+    .expect("target user should be created");
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/auth/users/{target_id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let actual: Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(actual["id"], target_id.to_string());
+    assert_eq!(actual["email"], email);
+    assert_eq!(actual["is_active"], true);
+    let object = actual
+        .as_object()
+        .expect("response should be a JSON object");
+    assert_eq!(
+        object.len(),
+        3,
+        "response should expose only the intended fields"
+    );
+    assert!(actual.get("password_hash").is_none());
+    assert!(actual.get("refresh_token").is_none());
+}
+
+#[tokio::test]
+async fn platform_admin_user_details_rejects_user_without_permission() {
+    let (app, _user_id, token, pool) = platform_admin_user_details_test_setup(false).await;
+    let target_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash) VALUES ($1, 'target-test-hash') RETURNING id",
+    )
+    .bind(format!("{}@example.com", Uuid::new_v4()))
+    .fetch_one(&pool)
+    .await
+    .expect("target user should be created");
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/auth/users/{target_id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn platform_admin_user_details_rejects_missing_token() {
+    let (app, _user_id, _token, _pool) = platform_admin_user_details_test_setup(true).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/auth/users/{}", Uuid::new_v4()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn platform_admin_user_details_returns_not_found_for_missing_user() {
+    let (app, _admin_id, token, _pool) = platform_admin_user_details_test_setup(true).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/auth/users/{}", Uuid::new_v4()))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let actual: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(actual["error"], "user_not_found");
+}
+
+#[tokio::test]
+async fn platform_admin_user_details_returns_not_found_for_inactive_user() {
+    let (app, _admin_id, token, pool) = platform_admin_user_details_test_setup(true).await;
+    let target_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash, is_active)
+         VALUES ($1, 'target-test-hash', FALSE)
+         RETURNING id",
+    )
+    .bind(format!("{}@example.com", Uuid::new_v4()))
+    .fetch_one(&pool)
+    .await
+    .expect("inactive target user should be created");
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/auth/users/{target_id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let actual: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(actual["error"], "user_not_found");
+}
+
+#[tokio::test]
+async fn platform_admin_user_details_rejects_malformed_uuid() {
+    let (app, _admin_id, token, _pool) = platform_admin_user_details_test_setup(true).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/auth/users/not-a-uuid")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

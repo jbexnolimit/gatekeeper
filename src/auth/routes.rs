@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
@@ -11,7 +11,7 @@ use validator::Validate;
 
 use crate::{
     AppState,
-    auth::password::{hash_password, verify_password},
+    auth::password::{hash_password, verify_password_for_login},
     auth::refresh_token::{generate_refresh_token, hash_refresh_token},
     auth::token::{create_access_token, validate_access_token},
 };
@@ -60,6 +60,7 @@ pub fn router() -> Router<AppState> {
         .route("/permission-check", get(permission_check))
         .route("/authorize", post(authorize_permission))
         .route("/me", axum::routing::get(me))
+        .route("/users/{user_id}", get(user_details))
 }
 
 async fn register(
@@ -169,6 +170,8 @@ async fn login(
         })?;
 
     let Some(row) = row else {
+        let _ = verify_password_for_login(&payload.password, None);
+
         record_failed_login(&state.db, &email).await.map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -183,7 +186,7 @@ async fn login(
     let password_hash: String = row.get("password_hash");
     let is_active: bool = row.get("is_active");
 
-    let password_matches = verify_password(&payload.password, &password_hash).unwrap_or(false);
+    let password_matches = verify_password_for_login(&payload.password, Some(&password_hash));
 
     if !password_matches || !is_active {
         record_failed_login(&state.db, &email).await.map_err(|_| {
@@ -235,7 +238,7 @@ async fn login(
     .await;
 
     if let Err(error) = refresh_expiry {
-        eprintln!("Refresh token insert failed: {error}");
+        tracing::error!(operation = "refresh_token_insert", error = %error, "Database operation failed");
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "refresh_token_creation_failed"})),
@@ -465,6 +468,39 @@ async fn me(
     })))
 }
 
+async fn user_details(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<uuid::Uuid>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    crate::auth::authorization::authorize(&state, &headers, "hookrelay.platform_admin").await?;
+
+    let row =
+        sqlx::query("SELECT id, email, is_active FROM users WHERE id = $1 AND is_active = TRUE")
+            .bind(user_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "user_lookup_failed"})),
+                )
+            })?;
+
+    let Some(row) = row else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "user_not_found"})),
+        ));
+    };
+
+    Ok(Json(json!({
+        "id": row.get::<uuid::Uuid, _>("id"),
+        "email": row.get::<String, _>("email"),
+        "is_active": row.get::<bool, _>("is_active")
+    })))
+}
+
 async fn permission_check(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -510,10 +546,19 @@ const DEFAULT_LOGIN_MAX_FAILED_ATTEMPTS: i32 = 5;
 const DEFAULT_LOGIN_RATE_LIMIT_WINDOW_SECONDS: i64 = 900;
 const DEFAULT_LOGIN_RATE_LIMIT_COOLDOWN_SECONDS: i64 = 900;
 
-fn login_rate_limit_setting<T: std::str::FromStr>(name: &str, default: T) -> T {
+const MIN_LOGIN_MAX_FAILED_ATTEMPTS: i32 = 1;
+const MAX_LOGIN_MAX_FAILED_ATTEMPTS: i32 = 100;
+const MIN_LOGIN_RATE_LIMIT_SECONDS: i64 = 1;
+const MAX_LOGIN_RATE_LIMIT_SECONDS: i64 = 86_400;
+
+fn login_rate_limit_setting<T>(name: &str, default: T, min: T, max: T) -> T
+where
+    T: std::str::FromStr + PartialOrd,
+{
     std::env::var(name)
         .ok()
         .and_then(|value| value.parse::<T>().ok())
+        .filter(|value| *value >= min && *value <= max)
         .unwrap_or(default)
 }
 
@@ -537,14 +582,20 @@ async fn record_failed_login(pool: &sqlx::PgPool, email: &str) -> Result<(), sql
     let max_attempts = login_rate_limit_setting(
         "LOGIN_MAX_FAILED_ATTEMPTS",
         DEFAULT_LOGIN_MAX_FAILED_ATTEMPTS,
+        MIN_LOGIN_MAX_FAILED_ATTEMPTS,
+        MAX_LOGIN_MAX_FAILED_ATTEMPTS,
     );
     let window_seconds = login_rate_limit_setting(
         "LOGIN_RATE_LIMIT_WINDOW_SECONDS",
         DEFAULT_LOGIN_RATE_LIMIT_WINDOW_SECONDS,
+        MIN_LOGIN_RATE_LIMIT_SECONDS,
+        MAX_LOGIN_RATE_LIMIT_SECONDS,
     );
     let cooldown_seconds = login_rate_limit_setting(
         "LOGIN_RATE_LIMIT_COOLDOWN_SECONDS",
         DEFAULT_LOGIN_RATE_LIMIT_COOLDOWN_SECONDS,
+        MIN_LOGIN_RATE_LIMIT_SECONDS,
+        MAX_LOGIN_RATE_LIMIT_SECONDS,
     );
 
     sqlx::query(

@@ -1,9 +1,18 @@
 pub mod auth;
 pub mod db;
 
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::State,
+    http::{HeaderValue, Request, StatusCode},
+    middleware::{self, Next},
+    response::Response,
+    routing::get,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -19,6 +28,40 @@ pub fn app(pool: PgPool) -> Router {
         .nest("/api/auth", auth::routes::router())
         .nest("/api/rbac", auth::rbac::router())
         .with_state(state)
+        .layer(
+            TraceLayer::new_for_http()
+                .on_response(DefaultOnResponse::new().level(tracing::Level::INFO))
+                .make_span_with(|request: &Request<Body>| {
+                    let request_id = request
+                        .headers()
+                        .get("x-request-id")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("missing");
+
+                    tracing::info_span!(
+                        "http_request",
+                        method = %request.method(),
+                        path = %request.uri().path(),
+                        request_id = %request_id,
+                    )
+                }),
+        )
+        .layer(middleware::from_fn(add_request_id))
+}
+
+async fn add_request_id(request: Request<Body>, next: Next) -> Response {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let request_id =
+        HeaderValue::from_str(&request_id).expect("UUID request IDs are valid HTTP header values");
+
+    let mut request = request;
+    request
+        .headers_mut()
+        .insert("x-request-id", request_id.clone());
+
+    let mut response = next.run(request).await;
+    response.headers_mut().insert("x-request-id", request_id);
+    response
 }
 
 async fn health_check() -> Json<Value> {
@@ -34,7 +77,8 @@ async fn readiness_check(
     sqlx::query("SELECT 1")
         .execute(&state.db)
         .await
-        .map_err(|_| {
+        .map_err(|error| {
+            tracing::error!(operation = "readiness_database_check", error = %error, "Database operation failed");
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({

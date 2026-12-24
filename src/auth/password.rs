@@ -1,7 +1,11 @@
+use std::sync::OnceLock;
+
 use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
+
+static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
 
 pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
     let password_hash = Argon2::default()
@@ -22,6 +26,25 @@ pub fn verify_password(
         .is_ok())
 }
 
+pub fn verify_password_for_login(password: &str, password_hash: Option<&str>) -> bool {
+    match password_hash {
+        Some(hash) => verify_password(password, hash).unwrap_or(false),
+        None => {
+            let _ = verify_password(password, dummy_password_hash());
+            false
+        }
+    }
+}
+
+fn dummy_password_hash() -> &'static str {
+    DUMMY_PASSWORD_HASH
+        .get_or_init(|| {
+            hash_password("gatekeeper-dummy-password-never-used")
+                .expect("dummy password hash generation should succeed")
+        })
+        .as_str()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34,6 +57,20 @@ mod tests {
         assert_ne!(hash, password);
         assert!(verify_password(password, &hash).unwrap());
         assert!(!verify_password("WrongPassword123!", &hash).unwrap());
+    }
+
+    #[test]
+    fn unknown_user_password_verification_uses_dummy_hash_and_fails() {
+        assert!(!verify_password_for_login("TestPassword123!", None,));
+        assert!(DUMMY_PASSWORD_HASH.get().is_some());
+    }
+
+    #[test]
+    fn login_password_verification_checks_existing_hash() {
+        let hash = hash_password("TestPassword123!").unwrap();
+
+        assert!(verify_password_for_login("TestPassword123!", Some(&hash),));
+        assert!(!verify_password_for_login("WrongPassword123!", Some(&hash),));
     }
 
     #[test]
