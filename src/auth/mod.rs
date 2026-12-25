@@ -5,4 +5,5 @@ pub mod permissions;
 pub mod rbac;
 pub mod refresh_token;
 pub mod routes;
+pub mod security_audit;
 pub mod token;

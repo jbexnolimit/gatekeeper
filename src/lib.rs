@@ -27,6 +27,7 @@ pub fn app(pool: PgPool) -> Router {
         .route("/ready", get(readiness_check))
         .nest("/api/auth", auth::routes::router())
         .nest("/api/rbac", auth::rbac::router())
+        .nest("/api/security", auth::security_audit::router())
         .with_state(state)
         .layer(
             TraceLayer::new_for_http()

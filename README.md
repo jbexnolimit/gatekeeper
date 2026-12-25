@@ -150,7 +150,11 @@ Each event includes its timestamp, event type, JSON metadata, and optional actor
 
 Audit metadata must not contain passwords, password hashes, access tokens, or refresh tokens. Failure events use generic reason metadata rather than storing submitted credentials. The migration is managed through SQLx and is applied as a pending migration when the application starts; verify the target database before starting the service.
 
-This milestone establishes event persistence and write-side instrumentation; it does not provide an audit-event read API or retention job.
+Authorized operators can read audit events through `GET /api/security/audit-events`, which requires the `security_audit.read` permission. The permission is seeded by `20261226000000_seed_security_audit_read_permission.sql` and is not automatically assigned to any role.
+
+Supported query parameters are `limit` (default 50, maximum 100), `offset` (default 0), `event_type`, `actor_user_id`, `target_user_id`, `from`, and `to`. UUID filters must be valid UUIDs; time filters must be RFC 3339 timestamps, and `from` cannot be later than `to`. Results are ordered newest first with a stable ID tie-breaker. The response contains `events`, `limit`, `offset`, and `has_more`. Invalid filters return HTTP 400; database failures return a generic error without exposing database details.
+
+Audit metadata must not contain passwords, password hashes, access tokens, or refresh tokens. The read API returns the explicitly defined audit fields rather than arbitrary table columns. A retention job is not included in this milestone.
 
 ## Bootstrap Administrator
 
