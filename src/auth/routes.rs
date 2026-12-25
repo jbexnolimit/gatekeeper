@@ -11,6 +11,7 @@ use validator::Validate;
 
 use crate::{
     AppState,
+    auth::audit,
     auth::password::{hash_password, verify_password_for_login},
     auth::refresh_token::{generate_refresh_token, hash_refresh_token},
     auth::token::{create_access_token, validate_access_token},
@@ -133,6 +134,7 @@ async fn register(
 
 async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     payload.validate().map_err(|_| {
@@ -155,6 +157,15 @@ async fn login(
     })?;
 
     if let Some(seconds) = retry_after {
+        record_login_audit(
+            &state,
+            &headers,
+            "auth.login.rate_limited",
+            None,
+            None,
+            json!({"retry_after_seconds": seconds}),
+        )
+        .await?;
         return Err(login_rate_limit_error(seconds));
     }
 
@@ -179,6 +190,15 @@ async fn login(
             )
         })?;
 
+        record_login_audit(
+            &state,
+            &headers,
+            "auth.login.failure",
+            None,
+            None,
+            json!({"reason": "invalid_credentials"}),
+        )
+        .await?;
         return Err(authentication_error());
     };
 
@@ -196,6 +216,15 @@ async fn login(
             )
         })?;
 
+        record_login_audit(
+            &state,
+            &headers,
+            "auth.login.failure",
+            None,
+            Some(user_id),
+            json!({"reason": "invalid_credentials"}),
+        )
+        .await?;
         return Err(authentication_error());
     }
 
@@ -227,6 +256,14 @@ async fn login(
     let refresh_token = generate_refresh_token();
     let refresh_token_hash = hash_refresh_token(&refresh_token);
 
+    let mut tx = state.db.begin().await.map_err(|error| {
+        tracing::error!(operation = "login_transaction", error = %error, "Database operation failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "login_failed"})),
+        )
+    })?;
+
     let refresh_expiry = sqlx::query(
         "INSERT INTO refresh_tokens (user_id, token_hash, expires_at) \
         VALUES ($1, $2, NOW() + ($3 * INTERVAL '1 second'))",
@@ -234,7 +271,7 @@ async fn login(
     .bind(user_id)
     .bind(&refresh_token_hash)
     .bind(REFRESH_TOKEN_TTL_SECONDS)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await;
 
     if let Err(error) = refresh_expiry {
@@ -245,6 +282,37 @@ async fn login(
         ));
     }
 
+    audit::record_event_in_transaction(
+        &mut tx,
+        "auth.login.success",
+        Some(user_id),
+        Some(user_id),
+        None,
+        audit::request_id(&headers),
+        json!({}),
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(
+            operation = "security_audit_write",
+            event_type = "auth.login.success",
+            error = %error,
+            "Failed to persist security audit event"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "login_failed"})),
+        )
+    })?;
+
+    tx.commit().await.map_err(|error| {
+        tracing::error!(operation = "login_transaction_commit", error = %error, "Database operation failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "login_failed"})),
+        )
+    })?;
+
     Ok(Json(json!({
         "access_token": access_token,
         "refresh_token": refresh_token,
@@ -254,11 +322,73 @@ async fn login(
     })))
 }
 
+async fn record_login_audit(
+    state: &AppState,
+    headers: &HeaderMap,
+    event_type: &str,
+    actor_user_id: Option<uuid::Uuid>,
+    target_user_id: Option<uuid::Uuid>,
+    metadata: Value,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    audit::record_event(
+        &state.db,
+        event_type,
+        actor_user_id,
+        target_user_id,
+        None,
+        audit::request_id(headers),
+        metadata,
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(
+            operation = "security_audit_write",
+            event_type,
+            error = %error,
+            "Failed to persist security audit event"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "login_failed"})),
+        )
+    })
+}
+
+async fn record_refresh_failure(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    audit::record_event(
+        &state.db,
+        "auth.refresh.failure",
+        None,
+        None,
+        None,
+        audit::request_id(headers),
+        json!({"reason": "invalid_refresh_token"}),
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(
+            operation = "security_audit_write",
+            event_type = "auth.refresh.failure",
+            error = %error,
+            "Failed to persist security audit event"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "refresh_failed"})),
+        )
+    })
+}
+
 async fn refresh(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<RefreshTokenRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     if payload.refresh_token.trim().is_empty() {
+        record_refresh_failure(&state, &headers).await?;
         return Err(refresh_token_error());
     }
 
@@ -291,6 +421,14 @@ async fn refresh(
     })?;
 
     let Some(row) = row else {
+        tx.rollback().await.map_err(|error| {
+            tracing::error!(operation = "refresh_failure_rollback", error = %error, "Database operation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "refresh_failed"})),
+            )
+        })?;
+        record_refresh_failure(&state, &headers).await?;
         return Err(refresh_token_error());
     };
 
@@ -344,6 +482,29 @@ async fn refresh(
         )
     })?;
 
+    audit::record_event_in_transaction(
+        &mut tx,
+        "auth.refresh.success",
+        Some(user_id),
+        Some(user_id),
+        None,
+        audit::request_id(&headers),
+        json!({}),
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(
+            operation = "security_audit_write",
+            event_type = "auth.refresh.success",
+            error = %error,
+            "Failed to persist security audit event"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "refresh_failed"})),
+        )
+    })?;
+
     tx.commit().await.map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -362,6 +523,7 @@ async fn refresh(
 
 async fn logout(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<LogoutRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<Value>)> {
     if payload.refresh_token.trim().is_empty() {
@@ -370,14 +532,55 @@ async fn logout(
 
     let token_hash = hash_refresh_token(&payload.refresh_token);
 
-    sqlx::query(
+    let mut tx = state.db.begin().await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "logout_failed"})),
+        )
+    })?;
+
+    let revoked_user_id = sqlx::query_scalar::<_, uuid::Uuid>(
         "UPDATE refresh_tokens SET revoked_at = NOW() \
-         WHERE token_hash = $1 AND revoked_at IS NULL",
+         WHERE token_hash = $1 AND revoked_at IS NULL \
+         RETURNING user_id",
     )
     .bind(&token_hash)
-    .execute(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "logout_failed"})),
+        )
+    })?;
+
+    if let Some(user_id) = revoked_user_id {
+        audit::record_event_in_transaction(
+            &mut tx,
+            "auth.logout.success",
+            Some(user_id),
+            Some(user_id),
+            None,
+            audit::request_id(&headers),
+            json!({}),
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                operation = "security_audit_write",
+                event_type = "auth.logout.success",
+                error = %error,
+                "Failed to persist security audit event"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "logout_failed"})),
+            )
+        })?;
+    }
+
+    tx.commit().await.map_err(|error| {
+        tracing::error!(operation = "logout_transaction_commit", error = %error, "Database operation failed");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "logout_failed"})),

@@ -1667,3 +1667,223 @@ async fn remove_permission_rejects_reserved_hookrelay_platform_admin() {
 
     assert!(assignment_exists);
 }
+async fn assert_rbac_audit_event(
+    request_id: uuid::Uuid,
+    expected_event: &str,
+    expected_target_user: Option<uuid::Uuid>,
+    expected_target_role: Option<uuid::Uuid>,
+    expected_metadata: serde_json::Value,
+) {
+    use sqlx::Row;
+
+    let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = gatekeeper::db::create_pool(&database_url).await.unwrap();
+
+    let row = sqlx::query(
+        "SELECT event_type, actor_user_id, target_user_id, target_role_id, request_id, metadata \
+         FROM security_audit_events WHERE request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(&pool)
+    .await
+    .expect("RBAC audit event should be persisted");
+
+    let event_type: String = row.get("event_type");
+    let actor_user_id: Option<uuid::Uuid> = row.get("actor_user_id");
+    let target_user_id: Option<uuid::Uuid> = row.get("target_user_id");
+    let target_role_id: Option<uuid::Uuid> = row.get("target_role_id");
+    let recorded_request_id: Option<uuid::Uuid> = row.get("request_id");
+    let metadata: serde_json::Value = row.get("metadata");
+
+    assert_eq!(event_type, expected_event);
+    assert!(
+        actor_user_id.is_some(),
+        "authorized actor should be recorded"
+    );
+    assert_eq!(target_user_id, expected_target_user);
+    assert_eq!(target_role_id, expected_target_role);
+    assert_eq!(recorded_request_id, Some(request_id));
+    assert_eq!(metadata, expected_metadata);
+}
+
+#[tokio::test]
+async fn audit_records_role_assignment() {
+    let (app, token) = app_with_permission("roles.assign").await;
+    let user_id = register_assignment_test_user(&app).await;
+    let role_id = create_assignment_test_role().await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/rbac/users/{user_id}/roles"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"role_id": role_id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let request_id = uuid::Uuid::parse_str(
+        response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert_rbac_audit_event(
+        request_id,
+        "rbac.role.assigned",
+        Some(user_id),
+        None,
+        serde_json::json!({"role_id": role_id}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn audit_records_permission_assignment() {
+    let (app, token) = app_with_permission("permissions.assign").await;
+    let role_id = create_assignment_test_role().await;
+    let permission_id = create_assignment_test_permission().await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/rbac/roles/{role_id}/permissions"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"permission_id": permission_id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let request_id = uuid::Uuid::parse_str(
+        response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert_rbac_audit_event(
+        request_id,
+        "rbac.permission.assigned",
+        None,
+        Some(role_id),
+        serde_json::json!({"permission_id": permission_id}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn audit_records_role_removal() {
+    let (app, token) = app_with_permission("roles.assign").await;
+    let user_id = register_assignment_test_user(&app).await;
+    let role_id = create_assignment_test_role().await;
+    let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = gatekeeper::db::create_pool(&database_url).await.unwrap();
+
+    sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)")
+        .bind(user_id)
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/rbac/users/{user_id}/roles/{role_id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let request_id = uuid::Uuid::parse_str(
+        response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert_rbac_audit_event(
+        request_id,
+        "rbac.role.removed",
+        Some(user_id),
+        None,
+        serde_json::json!({"role_id": role_id}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn audit_records_permission_removal() {
+    let (app, token) = app_with_permission("permissions.assign").await;
+    let role_id = create_assignment_test_role().await;
+    let permission_id = create_assignment_test_permission().await;
+    let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = gatekeeper::db::create_pool(&database_url).await.unwrap();
+
+    sqlx::query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(permission_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/rbac/roles/{role_id}/permissions/{permission_id}"
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let request_id = uuid::Uuid::parse_str(
+        response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert_rbac_audit_event(
+        request_id,
+        "rbac.permission.removed",
+        None,
+        Some(role_id),
+        serde_json::json!({"permission_id": permission_id}),
+    )
+    .await;
+}

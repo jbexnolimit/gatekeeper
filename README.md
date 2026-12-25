@@ -13,7 +13,8 @@ Gatekeeper is a backend portfolio project focused on secure authentication, perm
 - **Permission enforcement** — Protect API endpoints based on assigned permissions.
 - **PostgreSQL** — Relational storage for users, roles, permissions, and refresh tokens.
 - **Database migrations** — SQLx checks and applies pending migrations at application startup.
-- **Automated testing** — Unit tests and integration tests for authentication, health checks, and RBAC.
+- **Security audit events** — Persist authentication outcomes and RBAC assignment changes with actor/target attribution and request correlation where available.
+- **Automated testing** — Unit tests and integration tests for authentication, health checks, RBAC, and security audit persistence.
 
 ## Tech Stack
 
@@ -137,6 +138,19 @@ All endpoints return JSON unless otherwise indicated. Protected endpoints requir
 | DELETE | `/api/rbac/roles/{role_id}/permissions/{permission_id}` | `permissions.assign` |
 
 Protected endpoints require authentication and the corresponding permission. Assignment endpoints modify the relationship between existing records; they do not delete the underlying users, roles, or permissions.
+
+## Security Audit Events
+
+Gatekeeper records security-relevant events in the `security_audit_events` PostgreSQL table. The audit foundation covers:
+
+- Authentication: `auth.login.success`, `auth.login.failure`, `auth.login.rate_limited`, `auth.refresh.success`, `auth.refresh.failure`, and `auth.logout.success`.
+- RBAC changes: `rbac.role.assigned`, `rbac.role.removed`, `rbac.permission.assigned`, and `rbac.permission.removed`.
+
+Each event includes its timestamp, event type, JSON metadata, and optional actor user, target user, target role, and request ID fields. Anonymous authentication failures have no authenticated actor. Where practical, audit writes share a database transaction with the state change they record, so a failed audit write prevents that transaction from committing.
+
+Audit metadata must not contain passwords, password hashes, access tokens, or refresh tokens. Failure events use generic reason metadata rather than storing submitted credentials. The migration is managed through SQLx and is applied as a pending migration when the application starts; verify the target database before starting the service.
+
+This milestone establishes event persistence and write-side instrumentation; it does not provide an audit-event read API or retention job.
 
 ## Bootstrap Administrator
 

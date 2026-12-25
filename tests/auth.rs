@@ -1930,3 +1930,333 @@ async fn platform_admin_user_details_rejects_malformed_uuid() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+async fn security_audit_test_pool() -> sqlx::PgPool {
+    dotenvy::dotenv().ok();
+    let database_url =
+        env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set in .env");
+    gatekeeper::db::create_pool(&database_url)
+        .await
+        .expect("test database connection should succeed")
+}
+
+#[tokio::test]
+async fn audit_records_successful_login_with_actor_and_target() {
+    let app = test_app().await;
+    let pool = security_audit_test_pool().await;
+    let email = format!("{}@example.com", Uuid::new_v4());
+    let password = "AuditTestPassword123!";
+
+    let registration = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"email": email, "password": password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(registration.status(), StatusCode::CREATED);
+    let body = to_bytes(registration.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let user: Value = serde_json::from_slice(&body).unwrap();
+    let user_id = Uuid::parse_str(user["id"].as_str().unwrap()).unwrap();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"email": email, "password": password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let request_id = Uuid::parse_str(
+        response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let response_json: Value = serde_json::from_slice(&body).unwrap();
+    let access_token = response_json["access_token"].as_str().unwrap();
+    let refresh_token = response_json["refresh_token"].as_str().unwrap();
+
+    let row = sqlx::query(
+        "SELECT event_type, actor_user_id, target_user_id, request_id, metadata \
+         FROM security_audit_events WHERE request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(&pool)
+    .await
+    .expect("successful login audit event should persist");
+
+    assert_eq!(row.get::<String, _>("event_type"), "auth.login.success");
+    assert_eq!(row.get::<Option<Uuid>, _>("actor_user_id"), Some(user_id));
+    assert_eq!(row.get::<Option<Uuid>, _>("target_user_id"), Some(user_id));
+    assert_eq!(row.get::<Option<Uuid>, _>("request_id"), Some(request_id));
+
+    let metadata: Value = row.get("metadata");
+    let serialized_metadata = metadata.to_string();
+    assert!(!serialized_metadata.contains(password));
+    assert!(!serialized_metadata.contains(access_token));
+    assert!(!serialized_metadata.contains(refresh_token));
+}
+
+#[tokio::test]
+async fn audit_records_anonymous_login_failure_without_secrets() {
+    let app = test_app().await;
+    let pool = security_audit_test_pool().await;
+    let email = format!("{}@example.com", Uuid::new_v4());
+    let password = "NeverStoreThisPassword123!";
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"email": email, "password": password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let request_id = Uuid::parse_str(
+        response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    let row = sqlx::query(
+        "SELECT event_type, actor_user_id, target_user_id, request_id, metadata \
+         FROM security_audit_events WHERE request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(&pool)
+    .await
+    .expect("anonymous login failure audit event should persist");
+
+    assert_eq!(row.get::<String, _>("event_type"), "auth.login.failure");
+    assert_eq!(row.get::<Option<Uuid>, _>("actor_user_id"), None);
+    assert_eq!(row.get::<Option<Uuid>, _>("target_user_id"), None);
+    assert_eq!(row.get::<Option<Uuid>, _>("request_id"), Some(request_id));
+
+    let metadata: Value = row.get("metadata");
+    assert_eq!(metadata["reason"], "invalid_credentials");
+    assert!(!metadata.to_string().contains(&email));
+    assert!(!metadata.to_string().contains(password));
+}
+
+#[tokio::test]
+async fn audit_records_invalid_refresh_failure_without_token_material() {
+    let app = test_app().await;
+    let pool = security_audit_test_pool().await;
+    let supplied_token = format!("invalid-refresh-{}", Uuid::new_v4());
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/refresh")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"refresh_token": supplied_token}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let request_id = Uuid::parse_str(
+        response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    let row = sqlx::query(
+        "SELECT event_type, actor_user_id, target_user_id, request_id, metadata \
+         FROM security_audit_events WHERE request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(&pool)
+    .await
+    .expect("invalid refresh audit event should persist");
+
+    assert_eq!(row.get::<String, _>("event_type"), "auth.refresh.failure");
+    assert_eq!(row.get::<Option<Uuid>, _>("actor_user_id"), None);
+    assert_eq!(row.get::<Option<Uuid>, _>("target_user_id"), None);
+    assert_eq!(row.get::<Option<Uuid>, _>("request_id"), Some(request_id));
+
+    let metadata: Value = row.get("metadata");
+    assert_eq!(metadata["reason"], "invalid_refresh_token");
+    assert!(!metadata.to_string().contains(&supplied_token));
+}
+
+#[tokio::test]
+async fn audit_records_successful_refresh_and_logout() {
+    let app = test_app().await;
+    let pool = security_audit_test_pool().await;
+    let email = format!("{}@example.com", Uuid::new_v4());
+    let password = "AuditFlowPassword123!";
+
+    let register_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"email": email, "password": password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(register_response.status(), StatusCode::CREATED);
+    let register_body = to_bytes(register_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let register_json: Value = serde_json::from_slice(&register_body).unwrap();
+    let user_id = Uuid::parse_str(
+        register_json["id"]
+            .as_str()
+            .expect("registration should return user ID"),
+    )
+    .unwrap();
+
+    let login_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"email": email, "password": password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_response.status(), StatusCode::OK);
+
+    let login_body = to_bytes(login_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let login_json: Value = serde_json::from_slice(&login_body).unwrap();
+    let refresh_token = login_json["refresh_token"]
+        .as_str()
+        .expect("login response should include refresh token")
+        .to_owned();
+
+    let refresh_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/refresh")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"refresh_token": refresh_token}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refresh_response.status(), StatusCode::OK);
+    let refresh_request_id = Uuid::parse_str(
+        refresh_response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let refresh_body = to_bytes(refresh_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let refresh_json: Value = serde_json::from_slice(&refresh_body).unwrap();
+    let rotated_token = refresh_json["refresh_token"]
+        .as_str()
+        .expect("refresh should return replacement token")
+        .to_owned();
+
+    let logout_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"refresh_token": rotated_token}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_response.status(), StatusCode::NO_CONTENT);
+    let logout_request_id = Uuid::parse_str(
+        logout_response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    for (event_type, request_id) in [
+        ("auth.refresh.success", refresh_request_id),
+        ("auth.logout.success", logout_request_id),
+    ] {
+        let row = sqlx::query(
+            "SELECT event_type, actor_user_id, target_user_id, request_id, metadata \
+             FROM security_audit_events WHERE request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|error| panic!("{event_type} audit event should persist: {error}"));
+
+        assert_eq!(row.get::<String, _>("event_type"), event_type);
+        assert_eq!(row.get::<Option<Uuid>, _>("actor_user_id"), Some(user_id));
+        assert_eq!(row.get::<Option<Uuid>, _>("target_user_id"), Some(user_id));
+        assert_eq!(row.get::<Option<Uuid>, _>("request_id"), Some(request_id));
+
+        let metadata: Value = row.get("metadata");
+        let serialized = metadata.to_string();
+        assert!(!serialized.contains(&refresh_token));
+        assert!(!serialized.contains(&rotated_token));
+    }
+}

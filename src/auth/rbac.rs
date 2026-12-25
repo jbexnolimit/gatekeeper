@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 use sqlx::{Error as SqlxError, Row};
 use validator::Validate;
 
-use crate::{AppState, auth::authorization::authorize};
+use crate::{
+    AppState,
+    auth::{audit, authorization::authorize},
+};
 
 const RESERVED_PERMISSION_KEYS: &[&str] = &["hookrelay.platform_admin"];
 
@@ -392,7 +395,7 @@ async fn assign_role_to_user(
     Path(user_id): Path<uuid::Uuid>,
     Json(input): Json<AssignRoleRequest>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    authorize(&state, &headers, "roles.assign").await?;
+    let actor = authorize(&state, &headers, "roles.assign").await?;
 
     let protected_role: bool = sqlx::query_scalar(
         "SELECT EXISTS (
@@ -420,11 +423,50 @@ async fn assign_role_to_user(
         ));
     }
 
+    let mut tx = state.db.begin().await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "role_assignment_failed"})),
+        )
+    })?;
+
     let result = sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)")
         .bind(user_id)
         .bind(input.role_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await;
+
+    if result.is_ok() {
+        audit::record_event_in_transaction(
+            &mut tx,
+            "rbac.role.assigned",
+            Some(actor.id),
+            Some(user_id),
+            None,
+            audit::request_id(&headers),
+            json!({"role_id": input.role_id}),
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                operation = "security_audit_write",
+                event_type = "rbac.role.assigned",
+                error = %error,
+                "Failed to persist security audit event"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "role_assignment_failed"})),
+            )
+        })?;
+
+        tx.commit().await.map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "role_assignment_failed"})),
+            )
+        })?;
+    }
 
     match result {
         Ok(_) => Ok((
@@ -456,7 +498,7 @@ async fn assign_permission_to_role(
     Path(role_id): Path<uuid::Uuid>,
     Json(input): Json<AssignPermissionRequest>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    authorize(&state, &headers, "permissions.assign").await?;
+    let actor = authorize(&state, &headers, "permissions.assign").await?;
 
     let permission_key: Option<String> =
         sqlx::query_scalar("SELECT key FROM permissions WHERE id = $1")
@@ -484,12 +526,51 @@ async fn assign_permission_to_role(
         ));
     }
 
+    let mut tx = state.db.begin().await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "permission_assignment_failed"})),
+        )
+    })?;
+
     let result =
         sqlx::query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)")
             .bind(role_id)
             .bind(input.permission_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await;
+
+    if result.is_ok() {
+        audit::record_event_in_transaction(
+            &mut tx,
+            "rbac.permission.assigned",
+            Some(actor.id),
+            None,
+            Some(role_id),
+            audit::request_id(&headers),
+            json!({"permission_id": input.permission_id}),
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                operation = "security_audit_write",
+                event_type = "rbac.permission.assigned",
+                error = %error,
+                "Failed to persist security audit event"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "permission_assignment_failed"})),
+            )
+        })?;
+
+        tx.commit().await.map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "permission_assignment_failed"})),
+            )
+        })?;
+    }
 
     match result {
         Ok(_) => Ok((
@@ -520,7 +601,7 @@ async fn remove_role_from_user(
     headers: HeaderMap,
     Path((user_id, role_id)): Path<(uuid::Uuid, uuid::Uuid)>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authorize(&state, &headers, "roles.assign").await?;
+    let actor = authorize(&state, &headers, "roles.assign").await?;
 
     let protected_role: bool = sqlx::query_scalar(
         "SELECT EXISTS (
@@ -548,10 +629,17 @@ async fn remove_role_from_user(
         ));
     }
 
+    let mut tx = state.db.begin().await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "role_removal_failed"})),
+        )
+    })?;
+
     let result = sqlx::query("DELETE FROM user_roles WHERE user_id = $1 AND role_id = $2")
         .bind(user_id)
         .bind(role_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await
         .map_err(|_| {
             (
@@ -567,6 +655,36 @@ async fn remove_role_from_user(
         ));
     }
 
+    audit::record_event_in_transaction(
+        &mut tx,
+        "rbac.role.removed",
+        Some(actor.id),
+        Some(user_id),
+        None,
+        audit::request_id(&headers),
+        json!({"role_id": role_id}),
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(
+            operation = "security_audit_write",
+            event_type = "rbac.role.removed",
+            error = %error,
+            "Failed to persist security audit event"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "role_removal_failed"})),
+        )
+    })?;
+
+    tx.commit().await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "role_removal_failed"})),
+        )
+    })?;
+
     Ok(Json(json!({
         "message": "role_removed",
         "user_id": user_id,
@@ -579,7 +697,7 @@ async fn remove_permission_from_role(
     headers: HeaderMap,
     Path((role_id, permission_id)): Path<(uuid::Uuid, uuid::Uuid)>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authorize(&state, &headers, "permissions.assign").await?;
+    let actor = authorize(&state, &headers, "permissions.assign").await?;
 
     let permission_key: Option<String> =
         sqlx::query_scalar("SELECT key FROM permissions WHERE id = $1")
@@ -603,11 +721,18 @@ async fn remove_permission_from_role(
         ));
     }
 
+    let mut tx = state.db.begin().await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "permission_removal_failed"})),
+        )
+    })?;
+
     let result =
         sqlx::query("DELETE FROM role_permissions WHERE role_id = $1 AND permission_id = $2")
             .bind(role_id)
             .bind(permission_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await
             .map_err(|_| {
                 (
@@ -622,6 +747,36 @@ async fn remove_permission_from_role(
             Json(json!({"error": "permission_assignment_not_found"})),
         ));
     }
+
+    audit::record_event_in_transaction(
+        &mut tx,
+        "rbac.permission.removed",
+        Some(actor.id),
+        None,
+        Some(role_id),
+        audit::request_id(&headers),
+        json!({"permission_id": permission_id}),
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(
+            operation = "security_audit_write",
+            event_type = "rbac.permission.removed",
+            error = %error,
+            "Failed to persist security audit event"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "permission_removal_failed"})),
+        )
+    })?;
+
+    tx.commit().await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "permission_removal_failed"})),
+        )
+    })?;
 
     Ok(Json(json!({
         "message": "permission_removed",
